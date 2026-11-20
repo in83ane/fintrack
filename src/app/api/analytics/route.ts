@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { supabase } from '@/src/lib/supabase';
+import { createClient } from '@supabase/supabase-js';
+import { getSupabaseUrl, getSupabaseAnonKey } from '@/src/lib/env';
 
 interface AnalyticsData {
   period: 'month' | 'quarter' | 'year' | 'all_time';
@@ -44,20 +45,35 @@ interface AnalyticsData {
 
 export async function GET(request: Request) {
   try {
-    // Get user from auth
+    // Extract bearer token from Authorization header
     const authHeader = request.headers.get('Authorization');
-    if (!authHeader) {
+    const match = authHeader?.match(/^Bearer\s+(.+)$/i);
+    const token = match ? match[1].trim() : null;
+
+    if (!token) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     const { searchParams } = new URL(request.url);
     const period = (searchParams.get('period') || 'all_time') as 'month' | 'quarter' | 'year' | 'all_time';
 
-    // Extract user ID from Supabase session (simplified for example)
-    // In production, properly decode the JWT
     const userIdHeader = request.headers.get('x-user-id');
     if (!userIdHeader) {
       return NextResponse.json({ error: 'User ID required' }, { status: 400 });
+    }
+
+    // Verify token with Supabase and enforce user match
+    const supabase = createClient(getSupabaseUrl(), getSupabaseAnonKey(), {
+      global: {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    });
+
+    const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+    if (authError || !user || user.id !== userIdHeader) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     // Get date filter based on period
@@ -73,17 +89,19 @@ export async function GET(request: Request) {
       startDate = new Date(now.getFullYear(), 0, 1);
     }
 
-    // Fetch all trades for user
+    // Fetch all trades for user (only after authentication is verified)
     const { data: trades, error } = await supabase
       .from('trades')
       .select('*')
-      .eq('user_id', userIdHeader)
+      .eq('user_id', user.id)
       .gte('execution_date', startDate.toISOString());
 
     if (error) throw error;
 
+    const tradesList = trades || [];
+
     // Filter for SELL trades (these indicate closed positions)
-    const closedTrades = trades.filter(
+    const closedTrades = tradesList.filter(
       (t: any) => t.type === 'SELL' || (t.profit_loss !== null && t.profit_loss !== 0)
     );
 
@@ -94,7 +112,7 @@ export async function GET(request: Request) {
     const winRate = totalTrades > 0 ? (wins.length / totalTrades) * 100 : 0;
 
     const totalPnL = closedTrades.reduce((sum: number, t: any) => sum + (t.profit_loss || 0), 0);
-    const totalInvested = trades
+    const totalInvested = tradesList
       .filter((t: any) => t.type === 'BUY')
       .reduce((sum: number, t: any) => sum + (t.total_cost || t.amount_usd || 0), 0);
 
@@ -211,7 +229,7 @@ export async function GET(request: Request) {
   } catch (error) {
     console.error('Analytics error:', error);
     return NextResponse.json(
-      { error: 'Failed to calculate analytics', details: error instanceof Error ? error.message : 'Unknown error' },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }
